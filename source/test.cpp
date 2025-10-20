@@ -11,10 +11,6 @@
 
 #include "test.h"
 
-
-// Just some hints on implementation
-// You could remove all of them
-
 const int MAX_NUM_EFFECTS = 2048;
 const int PARTICLES_PER_EFFECT = 64;
 const float EFFECT_TIME = 2.0;
@@ -104,18 +100,8 @@ void WorkerThread(void)
 	}
 }
 
-void RenderThread() {
-	while (!workerMustExit)
-	{
-		nvtxRangePush(__FUNCTION__);
-		test::render();
-		nvtxRangePop();
-	}
-}
-
 void test::init(void)
 {
-	// some code
 	for (size_t p = 0; p < MAX_NUM_EFFECTS * PARTICLES_PER_EFFECT; ++p) {
 		particles[p] = { -1.0, -1.0 };
 		velocities[p] = { 0.0, 0.0 };
@@ -128,10 +114,6 @@ void test::init(void)
 
 	std::thread workerThread(WorkerThread);
 	workerThread.detach(); // Glut + MSVC = join hangs in atexit()
-
-	std::thread renderThread(RenderThread);
-	renderThread.detach();
-	// some code
 }
 
 void test::term(void)
