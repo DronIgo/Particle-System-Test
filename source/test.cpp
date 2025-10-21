@@ -12,22 +12,27 @@
 
 #include "test.h"
 
+// enable time measurement
 //#define TIME_TESTING
-//#define REJECT_OVERFLOW_EFFECTS
-//#define INIT_WITH_MAX_EFFECTS
-const int NUM_THREADS = 32;
 
-const int MAX_NUM_EFFECTS = 2048;
-const int PARTICLES_PER_EFFECT = 64;
-#ifndef TIME_TESTING
-const int EFFECT_TIME = 2000;
-#else 
-const int EFFECT_TIME = 2000;
-#endif
+// defines a policy for what to do if we want to add another explosion while already having max amount active
+// if uncommented the extra explosion is discarded and not added to the screen (even if we press mouse button)
+// if commented we remove active effect which was added the earliest and replace it with new effect
+#define DISCARD_OVERFLOW_EXPLOSIONS
+
+// start the programm with NUM_MAX of explosions (usefull for testing and time experiments)
+//#define INIT_WITH_MAX_EXPLOSIONS
+
+const int NUM_THREADS = 2;
+
+const int NUM_MAX_EXPLOSIONS = 2;
+const int PARTICLES_PER_EXPLOSION = 64;
+const int TIME_PARTICLE_DISSAPEAR = 20000;
+const float NEW_EXPLOSION_PROBABILITY = 0.01;
+
 const float GRAVITY = 50;
 const float START_SPEED_MIN = 10.0;
 const float START_SPEED_MAX = 50.0;
-const float NEW_EFFECT_PROBABILITY = 1.0;
 
 class Particle {
 public:
@@ -46,17 +51,17 @@ public:
 };
 
 
-class Effect {
+class Explosion {
 public:
-	std::array<Particle, PARTICLES_PER_EFFECT> particles;
+	std::array<Particle, PARTICLES_PER_EXPLOSION> particles;
 	bool active = false;
 	int remainingTime;
 	int particlesNotOnScreen = 0;
 	
-	Effect() {}
+	Explosion() {}
 
 	void reset() {
-		remainingTime = EFFECT_TIME;
+		remainingTime = TIME_PARTICLE_DISSAPEAR;
 		particlesNotOnScreen = 0;
 		active = true;
 	}
@@ -77,7 +82,7 @@ public:
 	}
 
 	bool done() {
-		return remainingTime <= 0.0 || particlesNotOnScreen == PARTICLES_PER_EFFECT;
+		return remainingTime <= 0.0 || particlesNotOnScreen == PARTICLES_PER_EXPLOSION;
 	}
 
 	void end() {
@@ -86,14 +91,14 @@ public:
 			if (!p.active)
 				continue;
 			float r = test::randFloat();
-			if (r < NEW_EFFECT_PROBABILITY) {
-				test::addEffect(p.x, p.y);
+			if (r < NEW_EXPLOSION_PROBABILITY) {
+				test::addExplosion(p.x, p.y);
 			}
 		}
 	}
 };
 
-void swap(Effect& lhs, Effect& rhs) {
+void swap(Explosion& lhs, Explosion& rhs) {
 	std::swap(lhs.particles, rhs.particles);
 	std::swap(lhs.active, rhs.active);
 	std::swap(lhs.remainingTime, rhs.remainingTime);
@@ -104,24 +109,33 @@ static std::atomic_int globalTime;
 static int globalTimeRead;
 static std::atomic_bool workerMustExit = false;
 
-static std::array<Effect, MAX_NUM_EFFECTS> effects;
-static std::array<Effect, MAX_NUM_EFFECTS> replacementEffects;
-
-static std::array<std::mutex, MAX_NUM_EFFECTS> updatingMutex;
+static std::array<Explosion, NUM_MAX_EXPLOSIONS> effects;
+//instead of replacing explosion directly we put them in the queue protected with the mutex
+//and then pull them from the worker thread
+static std::array<Explosion, NUM_MAX_EXPLOSIONS> effectsQueue;
+static std::array<std::mutex, NUM_MAX_EXPLOSIONS> updatingMutex;
 
 static std::array<std::thread, NUM_THREADS> threads;
 
+//we use round-robin to define in which cell of the buffer we will put new explosion
 static std::atomic_uint circularIndexMax = 0;
-static std::atomic_uint activeEffects = 0;
+static std::atomic_uint activeExplosions = 0;
 static std::atomic_uint finishedThreads = 0;
+
+#ifdef DISCARD_OVERFLOW_EXPLOSIONS
+static std::array<int, NUM_MAX_EXPLOSIONS> freeIndecies;
+static std::atomic_uint freePointer = 0;
+static std::atomic_uint takePointer = 0;
+#endif
+
 
 #ifdef TIME_TESTING
 static std::array<long, NUM_THREADS> totalTimeMcThread;
 static std::array<int, NUM_THREADS> totalFullUpdatesThread;
-static std::array<long, NUM_THREADS> totalEffectsThread;
+static std::array<long, NUM_THREADS> totalExplosionsThread;
 #endif
 
-//return random float form 0.0 to 1.0
+
 float test::randFloat() {
 	static std::random_device rd;
 	static std::mt19937 e2(rd());
@@ -137,25 +151,27 @@ std::pair<float, float> test::generatePointInRing(float innerRad, float outerRad
 	return { radius * cos(angle), radius * sin(angle) };
 }
 
-void test::addEffect(float x, float y) {
-	thread_local Effect replacementEffect;
-#ifdef REJECT_OVERFLOW_EFFECTS
-	int _activeEffects = activeEffects.fetch_add(1);
-	if (_activeEffects >= MAX_NUM_EFFECTS) {
-		activeEffects.fetch_sub(1);
+void test::addExplosion(float x, float y) {
+	thread_local Explosion replacementExplosion;
+#ifdef DISCARD_OVERFLOW_EXPLOSIONS
+	int _takePointer = takePointer.fetch_add(1);
+	if (_takePointer >= freePointer) {
+		takePointer.fetch_sub(1);
 		return;
 	}
-#endif
+	int takeIdx = _takePointer % NUM_MAX_EXPLOSIONS;
+	int index = freeIndecies[takeIdx];
+#else
 	int index = circularIndexMax.fetch_add(1);
-	index = index % MAX_NUM_EFFECTS;
-
-	for (int p = 0; p < PARTICLES_PER_EFFECT; ++p) {
+	index = index % NUM_MAX_EXPLOSIONS;
+#endif
+	for (int p = 0; p < PARTICLES_PER_EXPLOSION; ++p) {
 		auto v = generatePointInRing(START_SPEED_MIN, START_SPEED_MAX);
-		replacementEffect.particles[p] = Particle{ x, y, v.first, v.second };
+		replacementExplosion.particles[p] = Particle{ x, y, v.first, v.second };
 	}
-	replacementEffect.reset();
+	replacementExplosion.reset();
 	updatingMutex[index].lock();
-	swap(replacementEffect, replacementEffects[index]);
+	swap(replacementExplosion, effectsQueue[index]);
 	updatingMutex[index].unlock();
 }
 
@@ -176,18 +192,20 @@ void WorkerThread(int threadId)
 #ifdef TIME_TESTING
 			std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
 #endif
-			for (size_t e = threadId; e < MAX_NUM_EFFECTS; e += NUM_THREADS) {
+			for (size_t e = threadId; e < NUM_MAX_EXPLOSIONS; e += NUM_THREADS) {
 				if (updatingMutex[e].try_lock()) {
-					if (replacementEffects[e].active) {
+					if (effectsQueue[e].active) {
 						effects[e].active = false;
-						swap(replacementEffects[e], effects[e]);
+						swap(effectsQueue[e], effects[e]);
 					}
 					updatingMutex[e].unlock();
 				}
 				if (effects[e].active && effects[e].remainingTime > 0.0) {
 					effects[e].process(delta);
 					if (effects[e].done()) {
-						activeEffects.fetch_sub(1);
+						int _freePointer = freePointer.fetch_add(1);
+						int freeIdx = _freePointer % NUM_MAX_EXPLOSIONS;
+						freeIndecies[freeIdx] = e;
 						effects[e].end();
 					}
 				}
@@ -211,25 +229,31 @@ void WorkerThread(int threadId)
 
 void test::init(void)
 {
+	for (int e = 0; e < NUM_MAX_EXPLOSIONS; ++e) {
+		freeIndecies[e] = e;
+	}
+	freePointer.fetch_add(NUM_MAX_EXPLOSIONS);
+
 #ifdef TIME_TESTING
 	for (int t = 0; t < NUM_THREADS; ++t) {
 		totalTimeMcThread[t] = 0;
 		totalFullUpdatesThread[t] = 0;
-		totalEffectsThread[t] = 0;
+		totalExplosionsThread[t] = 0;
 	}
 #endif
-#ifdef INIT_WITH_MAX_EFFECTS
+#ifdef INIT_WITH_MAX_EXPLOSIONS
 	//initialize with MAX NUM of effects - usefull for time testing
-	for (size_t e = 0; e < MAX_NUM_EFFECTS; ++e) {
-		float w = (float)SCREEN_WIDTH * ((float)(e + 1.0) / (float)(MAX_NUM_EFFECTS + 2));
-		for (size_t p = 0; p < PARTICLES_PER_EFFECT; ++p) {
+	for (size_t e = 0; e < NUM_MAX_EXPLOSIONS; ++e) {
+		float w = (float)SCREEN_WIDTH * ((float)(e + 1.0) / (float)(NUM_MAX_EXPLOSIONS + 2));
+		for (size_t p = 0; p < PARTICLES_PER_EXPLOSION; ++p) {
 			auto v = generatePointInRing(START_SPEED_MIN, START_SPEED_MAX);
 			effects[e].particles[p] = Particle{ w, SCREEN_HEIGHT - 5.0, v.first, v.second };
 		}
 		effects[e].reset();
 	}
-	circularIndexMax = MAX_NUM_EFFECTS;
-	activeEffects = MAX_NUM_EFFECTS;
+	circularIndexMax = NUM_MAX_EXPLOSIONS;
+	activeExplosions = NUM_MAX_EXPLOSIONS;
+	takePointer.fetch_add(NUM_MAX_EXPLOSIONS);
 #endif
 	for (int t = 0; t < NUM_THREADS; ++t) {
 		threads[t] = std::thread(WorkerThread, t);
@@ -248,24 +272,24 @@ void test::term(void)
 #ifdef TIME_TESTING
 	long totalTimeMc = 0;
 	int totalFullUpdates = 0;
-	int totalEffects = 0;
+	int totalExplosions = 0;
 	for (int t = 0; t < NUM_THREADS; ++t) {
 		totalTimeMc += totalTimeMcThread[t];
 		totalFullUpdates += totalFullUpdatesThread[t];
-		totalEffects += totalEffectsThread[t];
+		totalExplosions += totalExplosionsThread[t];
 	}
 	std::cout << std::endl << "Average time [mc]:  " << (float)totalTimeMc / (float)totalFullUpdates << std::endl;
 	std::cout << "Total time [mc]:  " << (float)totalTimeMc << std::endl;
 	std::cout << "Total updates:  " << (float)totalFullUpdates << std::endl;
-	std::cout << "Average num effects: " << totalEffects / totalFullUpdates << std::endl;
+	std::cout << "Average num effects: " << totalExplosions / totalFullUpdates << std::endl;
 #endif
 }
 
 void test::render(void)
 {
-	for (size_t e = 0; e < MAX_NUM_EFFECTS; ++e) {
+	for (size_t e = 0; e < NUM_MAX_EXPLOSIONS; ++e) {
 		if (effects[e].active) {
-			for (size_t p = 0; p < PARTICLES_PER_EFFECT; ++p) {
+			for (size_t p = 0; p < PARTICLES_PER_EXPLOSION; ++p) {
 				Particle particle = effects[e].particles[p];
 				if (particle.active) {
 					float nt = (float)(e % NUM_THREADS) / (float)(NUM_THREADS);
@@ -284,5 +308,5 @@ void test::update(int dt)
 void test::on_click(int x, int y)
 {
 	y = test::SCREEN_HEIGHT - y;
-	addEffect(x, y);
+	addExplosion(x, y);
 }

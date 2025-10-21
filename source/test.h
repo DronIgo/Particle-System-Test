@@ -5,9 +5,12 @@ namespace test
 	const float SCREEN_WIDTH = 1024;
 	const float SCREEN_HEIGHT = 768;
 
+	//return random float form 0.0 to 1.0
 	float randFloat();
+	//generates a random point in a circular ring within the range [innerRad, outerRad] from center
 	std::pair<float, float> generatePointInRing(float innerRad, float outerRad);
-	void addEffect(float x, float y);
+	//adds new effect to effectQueue
+	void addExplosion(float x, float y);
 
 	void render(void); // Only platform::drawPoint should be used
 	void update(int dt); // dt in milliseconds
