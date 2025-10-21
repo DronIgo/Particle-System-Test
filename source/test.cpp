@@ -15,20 +15,24 @@
 // enable time measurement
 //#define TIME_TESTING
 
-// defines a policy for what to do if we want to add another explosion while already having max amount active
-// if uncommented the extra explosion is discarded and not added to the screen (even if we press mouse button)
-// if commented we remove active effect which was added the earliest and replace it with new effect
-#define DISCARD_OVERFLOW_EXPLOSIONS
-
 // start the programm with NUM_MAX of explosions (usefull for testing and time experiments)
 //#define INIT_WITH_MAX_EXPLOSIONS
 
+// defines a policy for what to do if we want to add another explosion while already having max amount active
+// DISCARD_OVERFLOW - the extra explosion is discarded and not added to the screen (even if we press mouse button)
+// DISCARD_FIRST - we remove active effect which was added the earliest and replace it with new effect
+enum class OverflowPolicy {
+	DISCARD_OVERFLOW,
+	DISCARD_FIRST
+};
+const OverflowPolicy overflowPolicy = OverflowPolicy::DISCARD_OVERFLOW;
+
 const int NUM_THREADS = 64;
 
-const int NUM_MAX_EXPLOSIONS = 2028;
+const int NUM_MAX_EXPLOSIONS = 2048;
 const int PARTICLES_PER_EXPLOSION = 64;
 const int TIME_PARTICLE_DISSAPEAR = 2000;
-const float NEW_EXPLOSION_PROBABILITY = 1.;
+const float NEW_EXPLOSION_PROBABILITY = 0.01;
 
 const float GRAVITY = 50;
 const float START_SPEED_MIN = 10.0;
@@ -109,26 +113,31 @@ static std::atomic_int globalTime;
 static int globalTimeRead;
 static std::atomic_bool workerMustExit = false;
 
-static std::array<Explosion, NUM_MAX_EXPLOSIONS> effects;
+static std::array<Explosion, NUM_MAX_EXPLOSIONS> explosions;
 //instead of replacing explosion directly we put them in the queue protected with the mutex
 //and then pull them from the worker thread
-static std::array<Explosion, NUM_MAX_EXPLOSIONS> effectsQueue;
+static std::array<Explosion, NUM_MAX_EXPLOSIONS> explosionsQueue;
 static std::array<std::mutex, NUM_MAX_EXPLOSIONS> updatingMutex;
 
 static std::array<std::thread, NUM_THREADS> threads;
-
-//we use round-robin to define in which cell of the buffer we will put new explosion
-static std::atomic_uint circularIndexMax = 0;
-static std::atomic_uint activeExplosions = 0;
 static std::atomic_uint finishedThreads = 0;
 
-#ifdef DISCARD_OVERFLOW_EXPLOSIONS
+//only used if overflowPolicy is DISCARD_OVERFLOW
 const int INDICES_BUFFER_LENGTH = NUM_MAX_EXPLOSIONS * 2;
 
+//circular buffer of indecies of cells in explosions array that do not contain an active explosion
 static std::array<std::atomic_int, INDICES_BUFFER_LENGTH> freeIndices;
+//we use two pointers to indicate how many free cells we have
+//each time we free a cell (explosion dissapears) 
+//we store it's index in freeIndices[freePointer % NUM_MAX_EXPLOSIONS] and increase freePointer
 static std::atomic_uint freePointer = 0;
+//each time we create new explosion we take free index from freeIndices[takePointer++]
 static std::atomic_uint takePointer = 0;
-#endif
+
+//only used if overflowPolicy is DISCARD_FIRST
+//we implement FIFO policy using round-robin
+static std::atomic_uint circularIndex = 0;
+
 
 
 #ifdef TIME_TESTING
@@ -155,29 +164,33 @@ std::pair<float, float> test::generatePointInRing(float innerRad, float outerRad
 
 void test::addExplosion(float x, float y) {
 	thread_local Explosion replacementExplosion;
-#ifdef DISCARD_OVERFLOW_EXPLOSIONS
-	int _takePointer = takePointer.fetch_add(1);
-	int takeIdx = _takePointer % NUM_MAX_EXPLOSIONS;
-	int index = freeIndices[takeIdx].load();
-	if (index == -1) {
-		takePointer.fetch_sub(1);
-		return;
+	int index;
+	if (overflowPolicy == OverflowPolicy::DISCARD_OVERFLOW) {
+		int _takePointer = takePointer.fetch_add(1);
+		int takeIdx = _takePointer % NUM_MAX_EXPLOSIONS;
+		index = freeIndices[takeIdx].load();
+		if (index == -1) {
+			takePointer.fetch_sub(1);
+			return;
+		}
+		freeIndices[takeIdx].store(-1);
 	}
-	freeIndices[takeIdx].store(-1);
-#else
-	int index = circularIndexMax.fetch_add(1);
-	index = index % NUM_MAX_EXPLOSIONS;
-#endif
+	else {
+		index = circularIndex.fetch_add(1);
+		index = index % NUM_MAX_EXPLOSIONS;
+	}
+
 	for (int p = 0; p < PARTICLES_PER_EXPLOSION; ++p) {
 		auto v = generatePointInRing(START_SPEED_MIN, START_SPEED_MAX);
 		replacementExplosion.particles[p] = Particle{ x, y, v.first, v.second };
 	}
 	replacementExplosion.reset();
 	updatingMutex[index].lock();
-	swap(replacementExplosion, effectsQueue[index]);
+	swap(replacementExplosion, explosionsQueue[index]);
 	updatingMutex[index].unlock();
 }
 
+//each WorkerThread iterates over the whole array of explosions only processing one of each NUM_THREADS cells
 void WorkerThread(int threadId)
 {
 	while (!workerMustExit)
@@ -197,19 +210,21 @@ void WorkerThread(int threadId)
 #endif
 			for (size_t e = threadId; e < NUM_MAX_EXPLOSIONS; e += NUM_THREADS) {
 				if (updatingMutex[e].try_lock()) {
-					if (effectsQueue[e].active) {
-						effects[e].active = false;
-						swap(effectsQueue[e], effects[e]);
+					if (explosionsQueue[e].active) {
+						explosions[e].active = false;
+						swap(explosionsQueue[e], explosions[e]);
 					}
 					updatingMutex[e].unlock();
 				}
-				if (effects[e].active && effects[e].remainingTime > 0.0) {
-					effects[e].process(delta);
-					if (effects[e].done()) {
-						int _freePointer = freePointer.fetch_add(1);
-						int freeIdx = _freePointer % NUM_MAX_EXPLOSIONS;
-						freeIndices[freeIdx].store(e);
-						effects[e].end();
+				if (explosions[e].active && explosions[e].remainingTime > 0.0) {
+					explosions[e].process(delta);
+					if (explosions[e].done()) {
+						if (overflowPolicy == OverflowPolicy::DISCARD_OVERFLOW) {
+							int _freePointer = freePointer.fetch_add(1);
+							int freeIdx = _freePointer % NUM_MAX_EXPLOSIONS;
+							freeIndices[freeIdx].store(e);
+						}
+						explosions[e].end();
 					}
 				}
 			}
@@ -232,10 +247,12 @@ void WorkerThread(int threadId)
 
 void test::init(void)
 {
-	for (int e = 0; e < NUM_MAX_EXPLOSIONS; ++e) {
-		freeIndices[e] = e;
+	if (overflowPolicy == OverflowPolicy::DISCARD_OVERFLOW) {
+		for (int e = 0; e < NUM_MAX_EXPLOSIONS; ++e) {
+			freeIndices[e] = e;
+		}
+		freePointer.fetch_add(NUM_MAX_EXPLOSIONS);
 	}
-	freePointer.fetch_add(NUM_MAX_EXPLOSIONS);
 
 #ifdef TIME_TESTING
 	for (int t = 0; t < NUM_THREADS; ++t) {
@@ -245,20 +262,23 @@ void test::init(void)
 	}
 #endif
 #ifdef INIT_WITH_MAX_EXPLOSIONS
-	//initialize with MAX NUM of effects - usefull for time testing
+	//initialize with MAX NUM of explosions - usefull for time testing
 	for (size_t e = 0; e < NUM_MAX_EXPLOSIONS; ++e) {
 		float w = (float)SCREEN_WIDTH * ((float)(e + 1.0) / (float)(NUM_MAX_EXPLOSIONS + 2));
 		for (size_t p = 0; p < PARTICLES_PER_EXPLOSION; ++p) {
 			auto v = generatePointInRing(START_SPEED_MIN, START_SPEED_MAX);
-			effects[e].particles[p] = Particle{ w, SCREEN_HEIGHT - 5.0, v.first, v.second };
+			explosions[e].particles[p] = Particle{ w, SCREEN_HEIGHT - 5.0, v.first, v.second };
 		}
-		effects[e].reset();
+		explosions[e].reset();
 	}
-	for (int e = 0; e < NUM_MAX_EXPLOSIONS; ++e) {
-		freeIndices[e] = -1;
+	if (overflowPolicy == OverflowPolicy::DISCARD_OVERFLOW) {
+		for (int e = 0; e < NUM_MAX_EXPLOSIONS; ++e) {
+			freeIndices[e] = -1;
+		}
+		takePointer.fetch_add(NUM_MAX_EXPLOSIONS);
 	}
-	circularIndexMax = NUM_MAX_EXPLOSIONS;
-	takePointer.fetch_add(NUM_MAX_EXPLOSIONS);
+	else
+		circularIndex = NUM_MAX_EXPLOSIONS;
 #endif
 	for (int t = 0; t < NUM_THREADS; ++t) {
 		threads[t] = std::thread(WorkerThread, t);
@@ -286,16 +306,16 @@ void test::term(void)
 	std::cout << std::endl << "Average time [mc]:  " << (float)totalTimeMc / (float)totalFullUpdates << std::endl;
 	std::cout << "Total time [mc]:  " << (float)totalTimeMc << std::endl;
 	std::cout << "Total updates:  " << (float)totalFullUpdates << std::endl;
-	std::cout << "Average num effects: " << totalExplosions / totalFullUpdates << std::endl;
+	std::cout << "Average num explosions: " << totalExplosions / totalFullUpdates << std::endl;
 #endif
 }
 
 void test::render(void)
 {
 	for (size_t e = 0; e < NUM_MAX_EXPLOSIONS; ++e) {
-		if (effects[e].active) {
+		if (explosions[e].active) {
 			for (size_t p = 0; p < PARTICLES_PER_EXPLOSION; ++p) {
-				Particle particle = effects[e].particles[p];
+				Particle particle = explosions[e].particles[p];
 				if (particle.active) {
 					float nt = (float)(e % NUM_THREADS) / (float)(NUM_THREADS);
 					platform::drawPoint(particle.x, particle.y, nt, 0.0, 1.0 - nt, 1.0);
