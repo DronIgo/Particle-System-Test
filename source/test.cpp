@@ -13,7 +13,6 @@
 #include "test.h"
 
 #define TIME_TESTING
-
 #define REJECT_OVERFLOW_EFFECTS
 
 const int NUM_THREADS = 32;
@@ -94,6 +93,13 @@ public:
 	}
 };
 
+void swap(Effect& lhs, Effect& rhs) {
+	std::swap(lhs.particles, rhs.particles);
+	std::swap(lhs.active, rhs.active);
+	std::swap(lhs.remainingTime, rhs.remainingTime);
+	std::swap(lhs.particlesNotOnScreen, rhs.particlesNotOnScreen);
+}
+
 static std::atomic_int globalTime;
 static int globalTimeRead;
 static std::atomic_bool workerMustExit = false;
@@ -132,6 +138,7 @@ std::pair<float, float> test::generatePointInRing(float innerRad, float outerRad
 }
 
 void test::addEffect(float x, float y) {
+	thread_local Effect replacementEffect;
 #ifdef REJECT_OVERFLOW_EFFECTS
 	int _activeEffects = activeEffects.fetch_add(1);
 	if (_activeEffects >= MAX_NUM_EFFECTS) {
@@ -141,13 +148,14 @@ void test::addEffect(float x, float y) {
 #endif
 	int index = circularIndexMax.fetch_add(1);
 	index = index % MAX_NUM_EFFECTS;
-	//TO DO: optimize later
-	updatingMutex[index].lock();
+
 	for (int p = 0; p < PARTICLES_PER_EFFECT; ++p) {
 		auto v = generatePointInRing(START_SPEED_MIN, START_SPEED_MAX);
-		replacementEffects[index].particles[p] = Particle{ x, y, v.first, v.second };
+		replacementEffect.particles[p] = Particle{ x, y, v.first, v.second };
 	}
-	replacementEffects[index].reset();
+	replacementEffect.reset();
+	updatingMutex[index].lock();
+	swap(replacementEffect, replacementEffects[index]);
 	updatingMutex[index].unlock();
 }
 
@@ -172,7 +180,7 @@ void WorkerThread(int threadId)
 				if (updatingMutex[e].try_lock()) {
 					if (replacementEffects[e].active) {
 						effects[e].active = false;
-						std::swap(replacementEffects[e], effects[e]);
+						swap(replacementEffects[e], effects[e]);
 					}
 					updatingMutex[e].unlock();
 				}
