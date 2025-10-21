@@ -14,16 +14,16 @@
 
 #define TIME_TESTING
 
-#define REJECT_OVERFLOW_EFFECTS true
+#define REJECT_OVERFLOW_EFFECTS
 
-const int NUM_THREADS = 8;
+const int NUM_THREADS = 32;
 
 const int MAX_NUM_EFFECTS = 2048;
 const int PARTICLES_PER_EFFECT = 64;
 #ifndef TIME_TESTING
 const int EFFECT_TIME = 2000;
 #else 
-const int EFFECT_TIME = 500;
+const int EFFECT_TIME = 2000;
 #endif
 const float GRAVITY = 50;
 const float START_SPEED_MIN = 10.0;
@@ -46,24 +46,36 @@ public:
 	~Particle() {}
 };
 
+
+class Effect {
+public:
+	std::array<Particle, PARTICLES_PER_EFFECT> particles;
+	bool active = false;
+	int remainingTime;
+	int particlesNotOnScreen = 0;
+	
+	Effect() {}
+	void reset() {
+		remainingTime = EFFECT_TIME;
+		particlesNotOnScreen = 0;
+		active = true;
+	}
+};
+
 static std::atomic_int globalTime;
 static int globalTimeRead;
 static std::atomic_bool workerMustExit = false;
 
-static std::array<Particle, MAX_NUM_EFFECTS * PARTICLES_PER_EFFECT> particles;
-static std::array<int, MAX_NUM_EFFECTS> remainingTime;
-static std::array<std::atomic_bool, MAX_NUM_EFFECTS> updating;
+static std::array<Effect, MAX_NUM_EFFECTS> effects;
+static std::array<Effect, MAX_NUM_EFFECTS> replacementEffects;
+
+static std::array<std::mutex, MAX_NUM_EFFECTS> updatingMutex;
 
 static std::array<std::thread, NUM_THREADS> threads;
 
 static std::atomic_uint circularIndexMax = 0;
 static std::atomic_uint activeEffects = 0;
-
-static std::atomic_uint loopCirculearIndexMax = 0;
-static std::atomic_uint loopActiveEffects = 0;
-static std::atomic_uint loopEffectIndex = 0;
-static std::atomic_uint loopTime = 0;
-static std::atomic_uint loopDeltaTime = 0;
+static std::atomic_uint finishedThreads = 0;
 
 #ifdef TIME_TESTING
 static std::array<long, NUM_THREADS> totalTimeMcThread;
@@ -88,22 +100,23 @@ std::pair<float, float> generatePointInRing(float innerRad, float outerRad) {
 }
 
 void addEffect(float x, float y) {
-	if (activeEffects == MAX_NUM_EFFECTS) {
-		if (REJECT_OVERFLOW_EFFECTS)
-			return;
+#ifdef REJECT_OVERFLOW_EFFECTS
+	int _activeEffects = activeEffects.fetch_add(1);
+	if (_activeEffects >= MAX_NUM_EFFECTS) {
+		activeEffects.fetch_sub(1);
+		return;
 	}
-	else {
-		activeEffects.fetch_add(1);
-	}
+#endif
 	int index = circularIndexMax.fetch_add(1);
 	index = index % MAX_NUM_EFFECTS;
-	updating[index].store(true);
+	//TO DO: optimize later
+	updatingMutex[index].lock();
 	for (int p = 0; p < PARTICLES_PER_EFFECT; ++p) {
 		auto v = generatePointInRing(START_SPEED_MIN, START_SPEED_MAX);
-		particles[index * PARTICLES_PER_EFFECT + p] = Particle{ x, y, v.first, v.second };
-		remainingTime[index] = EFFECT_TIME;
+		replacementEffects[index].particles[p] = Particle{ x, y, v.first, v.second };
 	}
-	updating[index].store(false);
+	replacementEffects[index].reset();
+	updatingMutex[index].unlock();
 }
 
 void WorkerThread(int threadId)
@@ -114,9 +127,6 @@ void WorkerThread(int threadId)
 
 		thread_local int lastTime = globalTime.load();
 		int time;
-		/*if (threadId == 0) {
-			globalTimeRead = globalTime.load();
-		}*/
 		time = globalTime.load(std::memory_order::memory_order_relaxed);
 
 		const int delta = time - lastTime;
@@ -127,33 +137,39 @@ void WorkerThread(int threadId)
 			std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
 #endif
 			for (size_t e = threadId; e < MAX_NUM_EFFECTS; e += NUM_THREADS) {
-				if (!updating[e].load() && remainingTime[e] > 0.0) {
-					remainingTime[e] -= delta;
-					for (size_t p = 0; p < PARTICLES_PER_EFFECT; ++p) {
-						size_t pIdx = e * PARTICLES_PER_EFFECT + p;
-#ifndef TIME_TESTING
-						if (particles[pIdx].active) {
-#endif
-							particles[pIdx].x += particles[pIdx].vx * ((float)delta / 1000.0f);
-							particles[pIdx].y += particles[pIdx].vy * ((float)delta / 1000.0f);
-							particles[pIdx].vy -= GRAVITY * ((float)delta / 1000.0f);
-							if (!particles[pIdx].insideWindow()) {
-								particles[pIdx] = Particle{};
+				if (updatingMutex[e].try_lock()) {
+					if (replacementEffects[e].active) {
+						effects[e].active = false;
+						std::swap(replacementEffects[e], effects[e]);
+					}
+					updatingMutex[e].unlock();
+				}
+				if (effects[e].remainingTime > 0.0) {
+					effects[e].remainingTime -= delta;
+					for (auto& p : effects[e].particles) {
+						if (p.active) {
+							p.x += p.vx * ((float)delta / 1000.0f);
+							p.y += p.vy * ((float)delta / 1000.0f);
+							p.vy -= GRAVITY * ((float)delta / 1000.0f);
+							if (!p.insideWindow()) {
+								p.active = false;
+								effects[e].particlesNotOnScreen++;
 							}
-							else if (remainingTime[e] <= 0.0) {
-								float r = randFloat();
-								float x = particles[pIdx].x;
-								float y = particles[pIdx].y;
-								if (p == 0) {
-									activeEffects.fetch_sub(1);
-								}
-								if (r < NEW_EFFECT_PROBABILITY) {
-									addEffect(x, y);
-								}
-							}
-#ifndef TIME_TESTING
 						}
-#endif
+					}
+					if (effects[e].remainingTime <= 0.0 || effects[e].particlesNotOnScreen == PARTICLES_PER_EFFECT) {
+						effects[e].active = false;
+						activeEffects.fetch_sub(1);
+						for (auto& p : effects[e].particles) {
+							if (!p.active)
+								continue;
+							float r = randFloat();
+							float x = p.x;
+							float y = p.y;
+							if (r < NEW_EFFECT_PROBABILITY) {
+								addEffect(x, y);
+							}
+						}
 					}
 				}
 			}
@@ -171,6 +187,7 @@ void WorkerThread(int threadId)
 
 		nvtxRangePop();
 	}
+	finishedThreads.fetch_add(1, std::memory_order::memory_order_relaxed);
 }
 
 void test::init(void)
@@ -183,18 +200,17 @@ void test::init(void)
 	}
 #endif
 	//initialize with MAX NUM of effects for time testing
-	for (size_t p = 0; p < MAX_NUM_EFFECTS * PARTICLES_PER_EFFECT; ++p) {
-		float w = (float)SCREEN_WIDTH * ((float)(p / PARTICLES_PER_EFFECT + 1.0) / (float)(MAX_NUM_EFFECTS + 1));
-		auto v = generatePointInRing(START_SPEED_MIN, START_SPEED_MAX);
-		particles[p] = Particle{ w, SCREEN_HEIGHT - 5.0, v.first, v.second };
+	for (size_t e = 0; e < MAX_NUM_EFFECTS; ++e) {
+		float w = (float)SCREEN_WIDTH * ((float)(e + 1.0) / (float)(MAX_NUM_EFFECTS + 2));
+		for (size_t p = 0; p < PARTICLES_PER_EFFECT; ++p) {
+			auto v = generatePointInRing(START_SPEED_MIN, START_SPEED_MAX);
+			effects[e].particles[p] = Particle{ w, SCREEN_HEIGHT - 5.0, v.first, v.second };
+		}
+		effects[e].reset();
 	}
-	for (size_t e = 0; e < MAX_NUM_EFFECTS; ++e) 
-		remainingTime[e] = EFFECT_TIME;
 	circularIndexMax = MAX_NUM_EFFECTS;
 	activeEffects = MAX_NUM_EFFECTS;
-	for (size_t e = 0; e < MAX_NUM_EFFECTS; ++e) {
-		updating[e].store(false);
-	}
+
 	for (int t = 0; t < NUM_THREADS; ++t) {
 		threads[t] = std::thread(WorkerThread, t);
 		threads[t].detach();// Glut + MSVC = join hangs in atexit()
@@ -205,6 +221,10 @@ void test::term(void)
 {
 	// some code
 	workerMustExit = true;
+
+	while (finishedThreads.load() < NUM_THREADS) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
 
 #ifdef TIME_TESTING
 	long totalTimeMc = 0;
@@ -229,11 +249,13 @@ void test::render(void)
 	// some code
 
 	for (size_t e = 0; e < MAX_NUM_EFFECTS; ++e) {
-		for (size_t p = 0; p < PARTICLES_PER_EFFECT; ++p) {
-			Particle particle = particles[e * PARTICLES_PER_EFFECT + p];
-			if (particle.active) {
-				float nt = (float)(e % NUM_THREADS) / (float)(NUM_THREADS);
-				platform::drawPoint(particle.x, particle.y, nt, 0.0, 1.0 - nt, 1.0);
+		if (effects[e].active) {
+			for (size_t p = 0; p < PARTICLES_PER_EFFECT; ++p) {
+				Particle particle = effects[e].particles[p];
+				if (particle.active) {
+					float nt = (float)(e % NUM_THREADS) / (float)(NUM_THREADS);
+					platform::drawPoint(particle.x, particle.y, nt, 0.0, 1.0 - nt, 1.0);
+				}
 			}
 		}
 	}
