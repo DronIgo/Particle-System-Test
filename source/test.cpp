@@ -12,7 +12,7 @@
 
 #include "test.h"
 
-//#define TIME_TESTING
+#define TIME_TESTING
 
 #define REJECT_OVERFLOW_EFFECTS true
 
@@ -36,9 +36,13 @@ public:
 	float y;
 	float vx;
 	float vy;
+	bool active = false;
 
+	bool insideWindow() {
+		return x > 0.0 && y > 0.0 && x < test::SCREEN_WIDTH&& y < test::SCREEN_HEIGHT;
+	}
 	Particle() {};
-	Particle(float _x, float _y, float _vx, float _vy) : x(_x), y(_y), vx(_vx), vy(_vy) {}
+	Particle(float _x, float _y, float _vx, float _vy) : x(_x), y(_y), vx(_vx), vy(_vy), active(true) {}
 	~Particle() {}
 };
 
@@ -62,9 +66,9 @@ static std::atomic_uint loopTime = 0;
 static std::atomic_uint loopDeltaTime = 0;
 
 #ifdef TIME_TESTING
-static std::atomic_long totalTimeMc = 0;
-static std::atomic_int totalFullUpdates = 0;
-static std::atomic_long totalEffect = 0;
+static std::array<long, NUM_THREADS> totalTimeMcThread;
+static std::array<int, NUM_THREADS> totalFullUpdatesThread;
+static std::array<long, NUM_THREADS> totalEffectsThread;
 #endif
 
 //return random float form 0.0 to 1.0
@@ -128,12 +132,15 @@ void WorkerThread(int threadId)
 					for (size_t p = 0; p < PARTICLES_PER_EFFECT; ++p) {
 						size_t pIdx = e * PARTICLES_PER_EFFECT + p;
 #ifndef TIME_TESTING
-						if (particles[pIdx].x > 0) {
+						if (particles[pIdx].active) {
 #endif
 							particles[pIdx].x += particles[pIdx].vx * ((float)delta / 1000.0f);
 							particles[pIdx].y += particles[pIdx].vy * ((float)delta / 1000.0f);
 							particles[pIdx].vy -= GRAVITY * ((float)delta / 1000.0f);
-							if (remainingTime[e] <= 0.0) {
+							if (!particles[pIdx].insideWindow()) {
+								particles[pIdx] = Particle{};
+							}
+							else if (remainingTime[e] <= 0.0) {
 								float r = randFloat();
 								float x = particles[pIdx].x;
 								float y = particles[pIdx].y;
@@ -152,9 +159,9 @@ void WorkerThread(int threadId)
 			}
 #ifdef TIME_TESTING
 			std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
-			int msCount = std::chrono::duration_cast<std::chrono::microseconds>(end - begin).count();
-			//totalFullUpdates.fetch_add(1);
-			totalTimeMc.fetch_add(msCount);
+			int mcCount = std::chrono::duration_cast<std::chrono::microseconds>(end - begin).count();
+			totalFullUpdatesThread[threadId] += 1;
+			totalTimeMcThread[threadId] += mcCount;
 #endif
 		}
 
@@ -168,6 +175,13 @@ void WorkerThread(int threadId)
 
 void test::init(void)
 {
+#ifdef TIME_TESTING
+	for (int t = 0; t < NUM_THREADS; ++t) {
+		totalTimeMcThread[t] = 0;
+		totalFullUpdatesThread[t] = 0;
+		totalEffectsThread[t] = 0;
+	}
+#endif
 	//initialize with MAX NUM of effects for time testing
 	for (size_t p = 0; p < MAX_NUM_EFFECTS * PARTICLES_PER_EFFECT; ++p) {
 		float w = (float)SCREEN_WIDTH * ((float)(p / PARTICLES_PER_EFFECT + 1.0) / (float)(MAX_NUM_EFFECTS + 1));
@@ -190,13 +204,22 @@ void test::init(void)
 void test::term(void)
 {
 	// some code
+	workerMustExit = true;
+
 #ifdef TIME_TESTING
+	long totalTimeMc = 0;
+	int totalFullUpdates = 0;
+	int totalEffects = 0;
+	for (int t = 0; t < NUM_THREADS; ++t) {
+		totalTimeMc += totalTimeMcThread[t];
+		totalFullUpdates += totalFullUpdatesThread[t];
+		totalEffects += totalEffectsThread[t];
+	}
 	std::cout << std::endl << "Average time [mc]:  " << (float)totalTimeMc / (float)totalFullUpdates << std::endl;
 	std::cout << "Total time [mc]:  " << (float)totalTimeMc << std::endl;
 	std::cout << "Total updates:  " << (float)totalFullUpdates << std::endl;
+	std::cout << "Average num effects: " << totalEffects / totalFullUpdates << std::endl;
 #endif
-	//std::cout << "Average num effects: " << totalEffect / totalFullUpdates << std::endl;
-	workerMustExit = true;
 
 	// some code
 }
@@ -208,8 +231,10 @@ void test::render(void)
 	for (size_t e = 0; e < MAX_NUM_EFFECTS; ++e) {
 		for (size_t p = 0; p < PARTICLES_PER_EFFECT; ++p) {
 			Particle particle = particles[e * PARTICLES_PER_EFFECT + p];
-			float nt = (float)(e % NUM_THREADS) / (float)(NUM_THREADS);
-			platform::drawPoint(particle.x, particle.y, nt, 0.0, 1.0 - nt, 1.0);
+			if (particle.active) {
+				float nt = (float)(e % NUM_THREADS) / (float)(NUM_THREADS);
+				platform::drawPoint(particle.x, particle.y, nt, 0.0, 1.0 - nt, 1.0);
+			}
 		}
 	}
 
