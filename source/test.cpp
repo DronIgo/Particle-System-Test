@@ -23,12 +23,12 @@
 // start the programm with NUM_MAX of explosions (usefull for testing and time experiments)
 //#define INIT_WITH_MAX_EXPLOSIONS
 
-const int NUM_THREADS = 2;
+const int NUM_THREADS = 64;
 
-const int NUM_MAX_EXPLOSIONS = 2;
+const int NUM_MAX_EXPLOSIONS = 2028;
 const int PARTICLES_PER_EXPLOSION = 64;
-const int TIME_PARTICLE_DISSAPEAR = 20000;
-const float NEW_EXPLOSION_PROBABILITY = 0.01;
+const int TIME_PARTICLE_DISSAPEAR = 2000;
+const float NEW_EXPLOSION_PROBABILITY = 1.;
 
 const float GRAVITY = 50;
 const float START_SPEED_MIN = 10.0;
@@ -123,7 +123,9 @@ static std::atomic_uint activeExplosions = 0;
 static std::atomic_uint finishedThreads = 0;
 
 #ifdef DISCARD_OVERFLOW_EXPLOSIONS
-static std::array<int, NUM_MAX_EXPLOSIONS> freeIndecies;
+const int INDICES_BUFFER_LENGTH = NUM_MAX_EXPLOSIONS * 2;
+
+static std::array<std::atomic_int, INDICES_BUFFER_LENGTH> freeIndices;
 static std::atomic_uint freePointer = 0;
 static std::atomic_uint takePointer = 0;
 #endif
@@ -155,12 +157,13 @@ void test::addExplosion(float x, float y) {
 	thread_local Explosion replacementExplosion;
 #ifdef DISCARD_OVERFLOW_EXPLOSIONS
 	int _takePointer = takePointer.fetch_add(1);
-	if (_takePointer >= freePointer) {
+	int takeIdx = _takePointer % NUM_MAX_EXPLOSIONS;
+	int index = freeIndices[takeIdx].load();
+	if (index == -1) {
 		takePointer.fetch_sub(1);
 		return;
 	}
-	int takeIdx = _takePointer % NUM_MAX_EXPLOSIONS;
-	int index = freeIndecies[takeIdx];
+	freeIndices[takeIdx].store(-1);
 #else
 	int index = circularIndexMax.fetch_add(1);
 	index = index % NUM_MAX_EXPLOSIONS;
@@ -205,7 +208,7 @@ void WorkerThread(int threadId)
 					if (effects[e].done()) {
 						int _freePointer = freePointer.fetch_add(1);
 						int freeIdx = _freePointer % NUM_MAX_EXPLOSIONS;
-						freeIndecies[freeIdx] = e;
+						freeIndices[freeIdx].store(e);
 						effects[e].end();
 					}
 				}
@@ -230,7 +233,7 @@ void WorkerThread(int threadId)
 void test::init(void)
 {
 	for (int e = 0; e < NUM_MAX_EXPLOSIONS; ++e) {
-		freeIndecies[e] = e;
+		freeIndices[e] = e;
 	}
 	freePointer.fetch_add(NUM_MAX_EXPLOSIONS);
 
@@ -251,8 +254,10 @@ void test::init(void)
 		}
 		effects[e].reset();
 	}
+	for (int e = 0; e < NUM_MAX_EXPLOSIONS; ++e) {
+		freeIndices[e] = -1;
+	}
 	circularIndexMax = NUM_MAX_EXPLOSIONS;
-	activeExplosions = NUM_MAX_EXPLOSIONS;
 	takePointer.fetch_add(NUM_MAX_EXPLOSIONS);
 #endif
 	for (int t = 0; t < NUM_THREADS; ++t) {
