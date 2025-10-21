@@ -12,9 +12,9 @@
 
 #include "test.h"
 
-#define TIME_TESTING
-#define REJECT_OVERFLOW_EFFECTS
-
+//#define TIME_TESTING
+//#define REJECT_OVERFLOW_EFFECTS
+//#define INIT_WITH_MAX_EFFECTS
 const int NUM_THREADS = 32;
 
 const int MAX_NUM_EFFECTS = 2048;
@@ -218,7 +218,8 @@ void test::init(void)
 		totalEffectsThread[t] = 0;
 	}
 #endif
-	//initialize with MAX NUM of effects for time testing
+#ifdef INIT_WITH_MAX_EFFECTS
+	//initialize with MAX NUM of effects - usefull for time testing
 	for (size_t e = 0; e < MAX_NUM_EFFECTS; ++e) {
 		float w = (float)SCREEN_WIDTH * ((float)(e + 1.0) / (float)(MAX_NUM_EFFECTS + 2));
 		for (size_t p = 0; p < PARTICLES_PER_EFFECT; ++p) {
@@ -229,7 +230,7 @@ void test::init(void)
 	}
 	circularIndexMax = MAX_NUM_EFFECTS;
 	activeEffects = MAX_NUM_EFFECTS;
-
+#endif
 	for (int t = 0; t < NUM_THREADS; ++t) {
 		threads[t] = std::thread(WorkerThread, t);
 		threads[t].detach();// Glut + MSVC = join hangs in atexit()
@@ -238,7 +239,6 @@ void test::init(void)
 
 void test::term(void)
 {
-	// some code
 	workerMustExit = true;
 
 	while (finishedThreads.load() < NUM_THREADS) {
@@ -259,14 +259,10 @@ void test::term(void)
 	std::cout << "Total updates:  " << (float)totalFullUpdates << std::endl;
 	std::cout << "Average num effects: " << totalEffects / totalFullUpdates << std::endl;
 #endif
-
-	// some code
 }
 
 void test::render(void)
 {
-	// some code
-
 	for (size_t e = 0; e < MAX_NUM_EFFECTS; ++e) {
 		if (effects[e].active) {
 			for (size_t p = 0; p < PARTICLES_PER_EFFECT; ++p) {
@@ -278,17 +274,11 @@ void test::render(void)
 			}
 		}
 	}
-
-	// some code
 }
 
 void test::update(int dt)
 {
-	// some code
-
 	globalTime.fetch_add(dt);
-
-	// some code
 }
 
 void test::on_click(int x, int y)
