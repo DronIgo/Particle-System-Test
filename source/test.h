@@ -1,8 +1,13 @@
+#include <utility>
 
 namespace test
 {
 	const float SCREEN_WIDTH = 1024;
 	const float SCREEN_HEIGHT = 768;
+
+	float randFloat();
+	std::pair<float, float> generatePointInRing(float innerRad, float outerRad);
+	void addEffect(float x, float y);
 
 	void render(void); // Only platform::drawPoint should be used
 	void update(int dt); // dt in milliseconds

@@ -55,10 +55,42 @@ public:
 	int particlesNotOnScreen = 0;
 	
 	Effect() {}
+
 	void reset() {
 		remainingTime = EFFECT_TIME;
 		particlesNotOnScreen = 0;
 		active = true;
+	}
+
+	void process(int delta) {
+		remainingTime -= delta;
+		for (auto& p : particles) {
+			if (p.active) {
+				p.x += p.vx * ((float)delta / 1000.0f);
+				p.y += p.vy * ((float)delta / 1000.0f);
+				p.vy -= GRAVITY * ((float)delta / 1000.0f);
+				if (!p.insideWindow()) {
+					p.active = false;
+					particlesNotOnScreen++;
+				}
+			}
+		}
+	}
+
+	bool done() {
+		return remainingTime <= 0.0 || particlesNotOnScreen == PARTICLES_PER_EFFECT;
+	}
+
+	void end() {
+		active = false;
+		for (auto& p : particles) {
+			if (!p.active)
+				continue;
+			float r = test::randFloat();
+			if (r < NEW_EFFECT_PROBABILITY) {
+				test::addEffect(p.x, p.y);
+			}
+		}
 	}
 };
 
@@ -84,7 +116,7 @@ static std::array<long, NUM_THREADS> totalEffectsThread;
 #endif
 
 //return random float form 0.0 to 1.0
-float randFloat() {
+float test::randFloat() {
 	static std::random_device rd;
 	static std::mt19937 e2(rd());
 	static std::uniform_real_distribution<float> dist(0.0, 1.0);
@@ -92,14 +124,14 @@ float randFloat() {
 	return dist(e2);
 }
 
-std::pair<float, float> generatePointInRing(float innerRad, float outerRad) {
+std::pair<float, float> test::generatePointInRing(float innerRad, float outerRad) {
 	float angle = randFloat() * 2.0 * M_PI;
 	float radius = innerRad + (outerRad - innerRad) * randFloat();
 
 	return { radius * cos(angle), radius * sin(angle) };
 }
 
-void addEffect(float x, float y) {
+void test::addEffect(float x, float y) {
 #ifdef REJECT_OVERFLOW_EFFECTS
 	int _activeEffects = activeEffects.fetch_add(1);
 	if (_activeEffects >= MAX_NUM_EFFECTS) {
@@ -144,32 +176,11 @@ void WorkerThread(int threadId)
 					}
 					updatingMutex[e].unlock();
 				}
-				if (effects[e].remainingTime > 0.0) {
-					effects[e].remainingTime -= delta;
-					for (auto& p : effects[e].particles) {
-						if (p.active) {
-							p.x += p.vx * ((float)delta / 1000.0f);
-							p.y += p.vy * ((float)delta / 1000.0f);
-							p.vy -= GRAVITY * ((float)delta / 1000.0f);
-							if (!p.insideWindow()) {
-								p.active = false;
-								effects[e].particlesNotOnScreen++;
-							}
-						}
-					}
-					if (effects[e].remainingTime <= 0.0 || effects[e].particlesNotOnScreen == PARTICLES_PER_EFFECT) {
-						effects[e].active = false;
+				if (effects[e].active && effects[e].remainingTime > 0.0) {
+					effects[e].process(delta);
+					if (effects[e].done()) {
 						activeEffects.fetch_sub(1);
-						for (auto& p : effects[e].particles) {
-							if (!p.active)
-								continue;
-							float r = randFloat();
-							float x = p.x;
-							float y = p.y;
-							if (r < NEW_EFFECT_PROBABILITY) {
-								addEffect(x, y);
-							}
-						}
+						effects[e].end();
 					}
 				}
 			}
